@@ -1,8 +1,9 @@
 module github.com/TomWu-Alchemi/project-framework
 
-go 1.26.8
+go 1.26.11
 
 require (
+	github.com/alicebob/miniredis/v2 v2.40.0
 	github.com/bytedance/sonic v1.15.4
 	github.com/gin-gonic/gin v1.12.0
 	github.com/nats-io/nats.go v1.53.1
@@ -49,6 +50,7 @@ require (
 	github.com/quic-go/quic-go v0.59.0 // indirect
 	github.com/twitchyliquid64/golang-asm v0.15.1 // indirect
 	github.com/ugorji/go/codec v1.3.1 // indirect
+	github.com/yuin/gopher-lua v1.1.1 // indirect
 	go.mongodb.org/mongo-driver/v2 v2.5.0 // indirect
 	go.uber.org/atomic v1.11.0 // indirect
 	go.uber.org/multierr v1.10.0 // indirect
