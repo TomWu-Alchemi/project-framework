@@ -130,6 +130,7 @@ func TestInitLogger_Idempotent(t *testing.T) {
 
 // F-12 验收：initLoggerWithDir(t.TempDir()) → 各级别写日志 → 文件存在且内容正确。
 func TestInitLoggerWithDir_WritesFiles(t *testing.T) {
+	stdout := captureStdout(t)
 	dir := t.TempDir()
 	initLoggerWithDir(dir)
 	t.Cleanup(Shutdown) // 先关闭句柄，Windows 上 t.TempDir 才能删除文件
@@ -181,6 +182,19 @@ func TestInitLoggerWithDir_WritesFiles(t *testing.T) {
 	if strings.Contains(string(infoData), "warn-line") {
 		t.Fatalf("warn must not go to info.log: %s", infoData)
 	}
+	out := readLogFile(t, filepath.Dir(stdout.Name()), filepath.Base(stdout.Name()))
+	for _, want := range []string{"info-line", "warn-line", "error-line", "access-line", "recovery-line"} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("legacy stdout missing %s: %s", want, out)
+		}
+	}
+	if strings.Contains(out, "dal-line") {
+		t.Fatalf("legacy DAL wrote to stdout: %s", out)
+	}
+	rt := runtimePtr.Load()
+	if len(rt.rotateWriters) != len(cases) {
+		t.Fatal("legacy hourly rotation must cover every file")
+	}
 }
 
 // F-12 验收：Shutdown 幂等（连续两次不 panic、不重复关闭）。
@@ -214,6 +228,7 @@ func TestShutdown_StopsRotateGoroutine(t *testing.T) {
 }
 
 func TestInitLoggerWithConfig_JSONNoStdoutCompress(t *testing.T) {
+	stdout := captureStdout(t)
 	dir := t.TempDir()
 	initOnce = sync.Once{} // 模拟新进程：让本轮 InitLoggerWithConfig 真正执行
 	InitLoggerWithConfig(LoggerConfig{
@@ -246,14 +261,17 @@ func TestInitLoggerWithConfig_JSONNoStdoutCompress(t *testing.T) {
 	if !strings.Contains(out, `"caller"`) {
 		t.Fatalf("default JSON log should include caller, got: %s", out)
 	}
+	if got := readLogFile(t, filepath.Dir(stdout.Name()), filepath.Base(stdout.Name())); got != "" {
+		t.Fatalf("legacy file-only config wrote to stdout: %s", got)
+	}
 
 	rt := runtimePtr.Load()
 	if rt == nil {
 		t.Fatal("InitLoggerWithConfig must publish a runtime")
 	}
 	for _, w := range rt.writers {
-		if !w.Compress {
-			t.Fatalf("Compress not set on %s", w.Filename)
+		if !w.Compress || !w.LocalTime || w.MaxSize != 30 {
+			t.Fatalf("legacy file settings differ for %s", w.Filename)
 		}
 	}
 }

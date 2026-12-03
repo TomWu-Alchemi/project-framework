@@ -15,7 +15,7 @@ func TestRotateLoop_RecoversAndContinues(t *testing.T) {
 	var calls atomic.Int32
 	second := make(chan struct{})
 	rt := &loggerRuntime{
-		writers:         []*lumberjack.Logger{{Filename: filepath.Join(t.TempDir(), "x.log")}},
+		rotateWriters:   []*lumberjack.Logger{{Filename: filepath.Join(t.TempDir(), "x.log")}},
 		rotateDone:      make(chan struct{}),
 		rotateExited:    make(chan struct{}),
 		untilNextRotate: func() time.Duration { return time.Millisecond },
