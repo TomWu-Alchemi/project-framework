@@ -12,6 +12,41 @@
 
 ---
 
+## [Unreleased]
+
+### 不兼容变更（Breaking）
+
+- **`logger.InitConfig` 新增 `Level` 字段**：公开函数签名与具名字段字面量（如 `InitConfig{JSON: true}`）保持兼容；非具名（位置式）结构体字面量会因新增字段编译失败，须改为具名字段初始化。
+
+### 新增
+
+- **请求上下文 API**：`logger.WithRequestID` / `logger.RequestID` / `logger.ContextFields` / `logger.WithContext` / `logger.FromContext`；底层新增 `internal/logctx` 共享私有 context key，供 `logger`、`httpclient`、`rpc`、`cacheproxy` 复用，避免 `httpclient` 反向依赖 `logger`。
+- **日志级别配置**：`logger.Level` 枚举（`LevelDebug` / `LevelInfo` / `LevelWarn` / `LevelError`）与 `logger.InitConfig.Level`。
+- **通道标识**：五类日志（`info` / `error` / `access` / `panic` / `dal`）在全部输出模式（stdout / file / both，JSON / Console）下自动携带 `channel` 字段。
+- **`request_id` 全链路**：Gin 访问日志与 Recovery（含 `brokenPipe`）、GORM（`Info` / `Warn` / `Error` / `Trace`）、`DalHttpClient`（`PostJson` / `GetWithRetry`）、`NatsRpcAccessLog`（访问、Recovery 与 `GetRecoveryLog() == nil` 回退分支）及 `CacheProxy`（8 处错误/告警/panic 日志）在 `ctx` 含请求 ID 时自动输出 `request_id`。
+- **GORM SQL 截断字段**：超过 256KiB 的 SQL 截断后输出 `sql`、`sql_truncated`、`sql_size`，与访问日志共用 `logutil.MaxLogBytes` 上限。
+
+### 行为变更（签名不变，语义已变，必须核对）
+
+1. **五类日志新增框架保留字段 `channel`**：`Init` / `InitLogger` / `InitLoggerWithConfig` 输出的日志（JSON 与 Console、stdout 与文件）均新增 `channel`（`info` / `error` / `access` / `panic` / `dal`）；`< Warn` 的业务日志归 `info`，`>= Warn` 归 `error`。业务已有的 `"channel"` 结构化字段会与框架字段重复，须改名。
+2. **`logger.Init` 未设置 `InitConfig.Level` 时最低业务日志级别默认为 `info`**：不再输出 `Debug` 级业务日志；需要时显式配置 `Level: logger.LevelDebug`。该级别仅作用于业务 logger（`info` / `error` 通道），`access` / `panic` / `dal` 保持最低 `Info`；旧入口 `InitLogger()` / `InitLoggerWithConfig()` 无 `Level` 字段，保持原有 `Debug` 行为。非法 `Level` 由 `Init` 返回 error 且不消耗 `initOnce`，修正后可重试。
+3. **NATS RPC `GetRecoveryLog() == nil` 回退分支改结构化**：由 `logger.Errorf("[Recovery from rpc panic] error(%v) path(%s) stack(%s)", ...)` 改为向全局业务 logger 输出 `msg == "[Recovery from rpc panic]"`，`error` / `path` / `stack` 改为独立结构化字段并附 `request_id`；即使无 `request_id`，该分支的日志形态也已改变。
+4. **`cacheproxy` 日志改结构化**：8 处错误/告警/panic 日志改为结构化输出（`key`，以及 `error` 或 `panic` + `stack`），并附 `request_id`；`msg` 统一为 `cacheproxy force setData failed`、`cacheproxy corrupted value treated as miss`、`cacheproxy setData panic`、`cacheproxy async setData failed`、`cacheproxy refresh panic`、`cacheproxy refresh getResource failed`、`cacheproxy refresh setData failed`、`cacheproxy getter panic recovered`；`p.log == nil` 时回退 `logger.GetLogger()`（未初始化时静默）。
+5. **GORM `Trace` 日志 SQL 截断与字段新增**：超过 256KiB 的 SQL 将截断，并新增 `sql_truncated`、`sql_size` 字段；只要 `ctx` 含 `request_id` 即自动附带，`l.Context = nil` 不再关闭 `request_id` 提取，仅控制自定义字段。
+6. **各适配器在 `ctx` 含 `request_id` 时自动输出 `"request_id"` 字段**：未调用 `logger.WithRequestID` 的存量代码无影响；不要把 `request_id` 提前 `.With(...)` 绑死在传入适配器的 logger 上，以免产生重复 key。
+
+### 迁移清单
+
+1. 全库搜索业务结构化日志中名为 `"channel"` 的字段并改名（如 `biz_channel` / `lead_channel`），避免重复 JSON key 导致采集端归错通道。
+2. 需要 `Debug` 级业务日志时显式设置 `Level: logger.LevelDebug`；沿用 `InitLogger()` / `InitLoggerWithConfig()` 的旧入口无需改动（仍为 `Debug`）。
+3. 在进程入口（HTTP 中间件、NATS 消费等）校验/生成请求 ID 并调用 `logger.WithRequestID` 写入一次 `ctx`；NATS 发送端把 `logger.RequestID(ctx)` 写入约定消息头（如 `X-Request-ID`），接收端在 `NatsRpcAccessLog` 外层读取并重建 `ctx`。框架不会自动传播该消息头，`DalHttpClient` 也不会自动写入出站 `X-Request-ID`。
+4. 每个通道 logger 只调用一次 `WithContext`（或入口一次 `FromContext` 后复用），后续业务字段用 `.With(...)` 附加；不要给传入 GORM / DAL / NATS RPC / cacheproxy 的 logger 预先绑定 `request_id`。
+5. 改用具名字段初始化 `InitConfig`（新增 `Level` 字段会使位置式结构体字面量编译失败）。
+6. 更新日志检索与告警规则：在日志平台为 `channel` 与 `request_id` 建立索引；核对 `cacheproxy` 8 条新 `msg`、NATS RPC 回退分支的 `[Recovery from rpc panic]` 文案，以及 GORM 日志新增的 `sql_truncated` / `sql_size` 字段。
+7. 使用 GORM 自定义 `Logger.Context` 时核对顶层同名覆盖语义：回调中显式输出的顶层 `request_id` 优先，自动字段不会重复追加；`zap.Namespace` 内的同名字段不覆盖顶层，`zap.Inline` 无法静态枚举 key，应避免在其中输出与自动关联字段同名的顶层字段。
+
+---
+
 ## [v0.0.6] - 2026-12-03
 
 ### 不兼容变更（Breaking）

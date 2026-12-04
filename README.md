@@ -10,6 +10,89 @@
 
 容器可用 `logger.Init(logger.InitConfig{JSON: true})` 将 info、error、access、panic 和 DAL 日志统一以 JSON 格式写入 stdout。`InitConfig.Output` 和 `InitConfig.Channels` 支持按类别选择 stdout、文件或双写。可通过 `FileConfig` 配置文件大小、备份保留、压缩、缓冲和整点轮转。分布式锁可通过 `util/distlock` 使用调用方的 Redis 客户端，接入示例与配置说明见 [技术方案](docs/logger-and-distlock.md)。
 
+## 日志请求上下文（request_id）
+
+框架通过统一的 context key 存取请求 ID：业务、访问、Recovery、DAL、GORM、NATS RPC 与缓存代理日志在 `ctx` 含请求 ID 时都会自动输出 `request_id`，便于在日志平台用单个 ID 串联全链路。接口定义见 [logger/context.go](logger/context.go)：
+
+| API | 说明 |
+| --- | --- |
+| `logger.WithRequestID(ctx, id)` | 将请求 ID 写入 `ctx`。`id` 为空或纯空白时直接返回原 `ctx`（已有 ID 不被覆盖）；有效 ID 原样存入（`strings.TrimSpace` 仅用于判空，不清洗）；`ctx == nil` 且 ID 有效时以 `context.Background()` 兜底。 |
+| `logger.RequestID(ctx)` | 读取请求 ID；`ctx == nil` 或未设置时返回 `""`。 |
+| `logger.ContextFields(ctx)` | 提取 `[]zap.Field`（当前仅 `request_id`）；无关联字段返回 `nil`。签名与 `logger.ContextFn` 一致，可直接作为 GORM `Logger.Context` 回调。 |
+| `logger.WithContext(ctx, base)` | 从 `ctx` 提取字段并 `base.With(...)`；`base == nil` 返回包内复用的 no-op logger，`ctx` 无字段时原样返回 `base`。仅用于写日志；判断通道是否启用请检查 `GetLogger()` / `GetAccessLog()` / `GetRecoveryLog()` / `GetDalLog()`。 |
+| `logger.FromContext(ctx)` | 等价于 `WithContext(ctx, GetLogger())`，用于业务应用日志；未初始化时返回 no-op logger，不 panic。 |
+
+请求 ID 的校验、生成与响应头传播由服务入口负责，并在入口写入一次 `ctx`：
+
+```go
+func RequestIDMiddleware() gin.HandlerFunc {
+	return func(c *gin.Context) {
+		id := c.GetHeader("X-Request-ID") // 按业务规则校验或生成
+		c.Request = c.Request.WithContext(logger.WithRequestID(c.Request.Context(), id))
+		c.Header("X-Request-ID", logger.RequestID(c.Request.Context()))
+		c.Next()
+	}
+}
+
+func handler(c *gin.Context) {
+	ctx := c.Request.Context()
+	logger.FromContext(ctx).Info("biz event", zap.String("order_no", orderNo))
+	// GORM / DalHttpClient / cacheproxy 等适配器接收 ctx 后自动附加 request_id
+}
+```
+
+`context.Context` 不随 NATS 消息跨进程传播：发送端应把 `logger.RequestID(ctx)` 写入约定消息头（如 `X-Request-ID`），接收端在 `NatsRpcAccessLog` **外层**读取并校验后调用 `logger.WithRequestID` 重建 `ctx`，再交给 `NatsRpcAccessLog`。框架不会自动传播该消息头，`DalHttpClient` 也不会自动写入出站 `X-Request-ID` 头。
+
+### 重复绑定约定
+
+zap 不会对同名字段去重。每个通道的原始 logger 只调用一次 `WithContext`（或在入口调用一次 `FromContext` 后复用该 logger），后续业务字段通过 `.With(...)` 附加；对已绑定 logger 再次调用 `WithContext` 会输出重复的 `"request_id"`。同理，不要把 `request_id` 提前 `.With(...)` 绑到传给 GORM、`DalHttpClient`、`NatsRpcAccessLog`、`CacheProxy` 等适配器的 logger 上——适配器会从 `ctx` 自动注入。
+
+```go
+// 通道原始 logger 只绑定一次 request_id；后续业务字段用 .With(...) 追加。
+ctxLog := logger.WithContext(ctx, logger.GetLogger())
+ctxLog.Info("order created", zap.String("order_no", orderNo))
+ctxLog.With(zap.String("step", "notify")).Info("order notified")
+
+// 自定义适配器：把 ContextFields 追加到当次字段，避免每条日志克隆 logger。
+fields = append(fields, logger.ContextFields(ctx)...)
+```
+
+### Gin 中间件顺序
+
+推荐注册顺序为 **RequestID → Ginzap → Recovery**：
+
+```go
+// 需先完成 logger.Init 初始化，再注册中间件（未初始化时 GetAccessLog/GetRecoveryLog 返回的 typed nil 会触发中间件空指针 panic）。
+if err := logger.Init(logger.InitConfig{JSON: true}); err != nil {
+	return err
+}
+r := gin.New()
+r.Use(RequestIDMiddleware()) // 业务提供：生成/校验请求 ID，写入 ctx 并回传响应头
+r.Use(logger.Ginzap(logger.GetAccessLog(), time.RFC3339, true))
+r.Use(logger.RecoveryWithZap(logger.GetRecoveryLog(), true))
+```
+
+`GinzapWithConfig` 在 `c.Next()` 之后从 `c.Request.Context()` 提取字段，因此请求 ID 中间件即使注册在 `Ginzap` 之后也能取到 `request_id`；`RecoveryWithZap` 则在 panic 发生时就地读取 `ctx`，按上述顺序注册可确保 panic 日志与随后的 500 访问日志都携带 `request_id`（Recovery 位于 Ginzap 内层，panic 收敛后 Ginzap 仍会写访问日志）。
+
+### 最低日志级别
+
+`logger.InitConfig.Level` 控制业务日志（`info` / `error` 通道）的最低输出级别，取值为 `logger.LevelDebug` / `LevelInfo` / `LevelWarn` / `LevelError`。**零值等价于 `LevelInfo`**：不显式配置时不再输出 `Debug` 级业务日志，需要调试日志须显式设置 `Level: logger.LevelDebug`。非法值由 `Init` 返回 error，且不消耗 `initOnce`，修正后可重试。
+
+```go
+err := logger.Init(logger.InitConfig{JSON: true, Level: logger.LevelDebug})
+```
+
+级别仅作用于业务 logger，`access` / `panic` / `dal` 通道保持最低 `Info`；旧入口 `InitLogger()` / `InitLoggerWithConfig()` 无 `Level` 字段，保持原有 `Debug` 行为。
+
+### 框架保留的顶层字段
+
+业务结构化字段不得复用以下顶层 key：
+
+- `channel`：五类日志（`info` / `error` / `access` / `panic` / `dal`）在全部输出模式（stdout / file / both，JSON / Console）下自动携带。`< Warn` 的业务日志归 `info`，`>= Warn` 归 `error`。业务自己的「渠道」字段请改用 `biz_channel` / `lead_channel` 等名称，否则同一 JSON 会出现重复 key，采集端可能归错通道。
+- `request_id`：`ctx` 含请求 ID 时由框架自动输出；不要在业务字段或传入适配器的 logger 上重复绑定（见「重复绑定约定」）。
+
+## 缓存约定与前提
+
 缓存补充约定：`cacheproxy.Init` 返回 `error`（`rdb == nil` 为 `ErrNilRedis`；重复合法 Init 为 `ErrAlreadyInitialized`），须检查返回值。`cacheproxy.Init(rdb, cacheproxy.WithFetchTimeout(d))` 可配置回源超时（默认 5s，`<= 0` 回退默认值）；超时的保证是「回源 ctx 携带 deadline 并传递到 getter」（无法强制中断不尊重 ctx 的 getter），超时后同一 key 的 singleflight 等待者会一并收到 `context.DeadlineExceeded`。Redis 中无法解析的缓存值按未命中处理并回源重写（自愈），同时输出 Warn 日志（含 key 与原始数据字节数，不含原始内容；每次降级均记录，不做限流）；同一 key 的过期刷新同时最多一个 goroutine；getter 的 panic 会在回源层收敛为 error 返回，不会击穿调用方。
 
 key 命名前提：singleflight 以**缓存 key 本身**为回源合并键——不同业务模块若共用同一 key 字符串、注入不同 getter，会互相加入对方的在途回源并拿到对方的数据，且互相覆盖缓存。key 必须按数据源全局唯一（建议命名空间化，如 `biz1:user:123`）。

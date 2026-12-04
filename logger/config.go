@@ -9,6 +9,7 @@ import (
 	"slices"
 	"time"
 
+	"go.uber.org/zap/zapcore"
 	"gopkg.in/natefinch/lumberjack.v2"
 )
 
@@ -34,9 +35,20 @@ const (
 
 var logChannels = [...]Channel{ChannelInfo, ChannelError, ChannelAccess, ChannelPanic, ChannelDAL}
 
-// InitConfig 配置全局 logger。Output 省略时写 stdout，Dir 省略时使用 ./log。
+// Level 指定业务日志（info/error 通道）的最低输出级别。
+type Level string
+
+const (
+	LevelDebug Level = "debug"
+	LevelInfo  Level = "info"
+	LevelWarn  Level = "warn"
+	LevelError Level = "error"
+)
+
+// InitConfig 配置全局 logger。Output 省略时写 stdout，Dir 省略时使用 ./log，Level 省略时使用 LevelInfo。
 type InitConfig struct {
 	Output        Output
+	Level         Level
 	JSON          bool
 	DisableCaller bool
 	Dir           string
@@ -69,6 +81,7 @@ var ErrAlreadyInitialized = errors.New("logger: already initialized")
 type loggerSettings struct {
 	json          bool
 	disableCaller bool
+	level         zapcore.Level
 	channels      map[Channel]channelSettings
 }
 
@@ -98,9 +111,14 @@ func Init(cfg InitConfig) error {
 }
 
 func (cfg InitConfig) resolve() (loggerSettings, error) {
+	level, err := parseLevel(cmp.Or(cfg.Level, LevelInfo))
+	if err != nil {
+		return loggerSettings{}, err
+	}
 	settings := loggerSettings{
 		json:          cfg.JSON,
 		disableCaller: cfg.DisableCaller,
+		level:         level,
 		channels:      make(map[Channel]channelSettings, len(logChannels)),
 	}
 	output := cmp.Or(cfg.Output, OutputStdout)
@@ -183,6 +201,21 @@ func (cfg InitConfig) resolve() (loggerSettings, error) {
 
 func validOutput(output Output) bool {
 	return output == OutputStdout || output == OutputFile || output == OutputBoth
+}
+
+func parseLevel(level Level) (zapcore.Level, error) {
+	switch level {
+	case LevelDebug:
+		return zapcore.DebugLevel, nil
+	case LevelInfo:
+		return zapcore.InfoLevel, nil
+	case LevelWarn:
+		return zapcore.WarnLevel, nil
+	case LevelError:
+		return zapcore.ErrorLevel, nil
+	default:
+		return zapcore.InfoLevel, fmt.Errorf("logger: invalid level %q", level)
+	}
 }
 
 func newLogWriter(channel Channel, path string) *lumberjack.Logger {
