@@ -11,6 +11,7 @@ import (
 
 	"github.com/TomWu-Alchemi/project-framework/internal/logutil"
 	"github.com/TomWu-Alchemi/project-framework/logger"
+	"github.com/TomWu-Alchemi/project-framework/redact"
 	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/micro"
 	errors2 "github.com/pkg/errors"
@@ -175,14 +176,46 @@ func NewNatsService(config ServiceConfig) (*NatsService, func(), error) {
 	return natsSrv, cleanup, nil
 }
 
+// AccessLogConfig 控制 NATS RPC 访问与 panic Recovery 日志脱敏策略。
+type AccessLogConfig struct {
+	// Redaction 控制 NATS RPC 访问与 Recovery 日志脱敏策略；nil 时使用 redact.DefaultPolicy()。
+	Redaction *redact.Policy
+	// AllowRawUnparsedData 允许无法解析为 JSON 的 NATS Data 经敏感值兜底扫描后输出；
+	// 默认 false（fail-closed：默认仅解析并脱敏 JSON，非 JSON 载荷输出占位符）。
+	AllowRawUnparsedData bool
+}
+
+// NatsRpcAccessLog 使用默认安全脱敏策略包装 NATS micro handler，记录访问与 panic Recovery 日志。
 func NatsRpcAccessLog(fn func(context.Context, micro.Request)) func(context.Context, micro.Request) {
-	return natsRpcAccessLog(fn, logger.GetAccessLog, logger.GetRecoveryLog, logger.GetLogger)
+	return NatsRpcAccessLogWithConfig(AccessLogConfig{}, fn)
+}
+
+// NatsRpcAccessLogWithConfig 按 cfg 指定的脱敏策略包装 NATS micro handler，记录访问与 panic Recovery 日志。
+func NatsRpcAccessLogWithConfig(cfg AccessLogConfig, fn func(context.Context, micro.Request)) func(context.Context, micro.Request) {
+	return natsRpcAccessLogWithPolicy(
+		fn,
+		redact.Effective(cfg.Redaction),
+		cfg.AllowRawUnparsedData,
+		logger.GetAccessLog,
+		logger.GetRecoveryLog,
+		logger.GetLogger,
+	)
 }
 
 func natsRpcAccessLog(
 	fn func(context.Context, micro.Request),
 	getAccess, getRecovery, getFallback func() *zap.Logger,
 ) func(context.Context, micro.Request) {
+	return natsRpcAccessLogWithPolicy(fn, redact.DefaultPolicy(), false, getAccess, getRecovery, getFallback)
+}
+
+func natsRpcAccessLogWithPolicy(
+	fn func(context.Context, micro.Request),
+	policy *redact.Policy,
+	allowRawUnparsed bool,
+	getAccess, getRecovery, getFallback func() *zap.Logger,
+) func(context.Context, micro.Request) {
+	policy = redact.Effective(policy)
 	return func(ctx context.Context, rawReq micro.Request) {
 		defer func() {
 			if r := recover(); r != nil {
@@ -192,7 +225,7 @@ func natsRpcAccessLog(
 						zap.Any("error", r),
 						zap.String("stack", string(debug.Stack())),
 					}
-					fields = append(fields, truncatedPayloadFields(rawReq)...)
+					fields = append(fields, truncatedPayloadFields(rawReq, policy, allowRawUnparsed)...)
 					fields = append(fields, logger.ContextFields(ctx)...)
 					rec.Error("[Recovery from rpc panic]", fields...)
 				} else if fb := getFallback(); fb != nil {
@@ -214,7 +247,7 @@ func natsRpcAccessLog(
 		start := time.Now()
 		fn(ctx, rawReq)
 		if access := getAccess(); access != nil {
-			fields := truncatedPayloadFields(rawReq)
+			fields := truncatedPayloadFields(rawReq, policy, allowRawUnparsed)
 			fields = append(fields, zap.Int64("latency_ms", time.Since(start).Milliseconds()))
 			fields = append(fields, logger.ContextFields(ctx)...)
 			access.Info("nats-rpc", fields...)
@@ -230,19 +263,29 @@ func (s *NatsService) GetClient() *nats.Conn {
 	return s.nc
 }
 
-func truncatedPayloadFields(rawReq micro.Request) []zap.Field {
+func truncatedPayloadFields(rawReq micro.Request, policy *redact.Policy, allowRawUnparsed bool) []zap.Field {
+	policy = redact.Effective(policy)
+	loggedData, dataTrunc, dataSize := policy.RedactNATSData(rawReq.Data(), allowRawUnparsed)
 	fields := []zap.Field{
 		zap.String("path", rawReq.Subject()),
+		zap.ByteString("data", loggedData),
+		zap.Bool("data_truncated", dataTrunc),
+		zap.Int("data_size", dataSize),
 	}
-	fields = append(fields, logutil.ZapTruncatedBytes("data", rawReq.Data())...)
-	fields = append(fields, logutil.ZapTruncatedString("header", headersToString(rawReq.Headers()))...)
+	fields = append(fields, logutil.ZapTruncatedString("header", headersToStringWithPolicy(rawReq.Headers(), policy))...)
 	return fields
 }
 
 func headersToString(m micro.Headers) string {
+	return headersToStringWithPolicy(m, redact.DefaultPolicy())
+}
+
+func headersToStringWithPolicy(m micro.Headers, policy *redact.Policy) string {
 	if len(m) == 0 {
 		return "{}"
 	}
+	policy = redact.Effective(policy)
+	noop := policy.IsNoop()
 
 	b := strings.Builder{}
 	// Grow 预估容量：每对 "key:[v]" 含分隔符按平均 24 字节估算，减少扩容拷贝。
@@ -257,7 +300,11 @@ func headersToString(m micro.Headers) string {
 
 		b.WriteString(k)
 		b.WriteString(":[")
-		b.WriteString(strings.Join(v, ","))
+		if !noop && policy.IsSensitiveHeader(k) {
+			b.WriteString(redact.FilteredHeaderValue)
+		} else {
+			b.WriteString(strings.Join(v, ","))
+		}
 		b.WriteString("]")
 
 		i++

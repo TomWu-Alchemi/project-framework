@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"testing"
 
+	"github.com/TomWu-Alchemi/project-framework/redact"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
 )
@@ -72,10 +73,11 @@ func BenchmarkAccessLogHeaders_Old(b *testing.B) {
 // 无中间过滤 map、无反射。与 Old 使用同一份 header，便于逐项对照。
 func BenchmarkAccessLogHeaders_New(b *testing.B) {
 	h := benchHeaders()
+	p := redact.DefaultPolicy()
 	l := benchDiscardLogger(zapcore.NewConsoleEncoder(zap.NewProductionEncoderConfig()))
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		l.Info("http", zap.Object("headers", headerLogObject(h)))
+		l.Info("http", zap.Object("headers", headerLogObject{headers: h, policy: p}))
 	}
 }

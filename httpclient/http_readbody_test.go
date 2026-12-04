@@ -6,7 +6,6 @@ package httpclient
 
 import (
 	"errors"
-	"fmt"
 	"net/http"
 	"strings"
 	"testing"
@@ -65,7 +64,10 @@ func TestGetWithRetry_BodyReadErrorWarnsBeforeRetry(t *testing.T) {
 	if ms, ok := got["latency_ms"].(int64); !ok || ms < 0 {
 		t.Fatalf("latency_ms = %v, want non-negative int64", got["latency_ms"])
 	}
-	if s := fmt.Sprint(got["error"]); s == "" {
-		t.Fatalf("error field missing or empty: %v", got)
+	if _, hasErr := got["error"]; hasErr {
+		t.Fatalf("default redaction must not log raw error field: %v", got)
+	}
+	if kind, _ := got["error_kind"].(string); kind != "read_error" {
+		t.Fatalf("error_kind = %q, want %q (fields=%v)", kind, "read_error", got)
 	}
 }
