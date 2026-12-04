@@ -3,19 +3,24 @@ package httpclient
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"math/rand/v2"
 	"net"
 	"net/http"
 	"net/url"
+	"os"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/TomWu-Alchemi/project-framework/internal/logctx"
 	"github.com/TomWu-Alchemi/project-framework/internal/logutil"
+	"github.com/TomWu-Alchemi/project-framework/redact"
 	"github.com/bytedance/sonic"
 	"go.uber.org/zap"
 )
@@ -32,6 +37,7 @@ const (
 type DalHttpClient struct {
 	httpClient *http.Client
 	dalLog     *zap.Logger
+	redaction  *redact.Policy
 }
 
 type DalHttpClientConf struct {
@@ -43,11 +49,14 @@ type DalHttpClientConf struct {
 	// 请求/响应记录，未注入时既不产生日志，也不占用全局日志通道（本字段与
 	// logger.GetDalLog() 相互独立，nil 不会回退全局 DAL 日志）。
 	DalLog *zap.Logger
+	// Redaction 控制 DAL 日志脱敏策略；nil 时使用 redact.DefaultPolicy()。
+	Redaction *redact.Policy
 }
 
 var (
-	ErrFailedRequest = errors.New("failed request")
-	ErrNilClient     = errors.New("httpclient: nil client")
+	ErrFailedRequest    = errors.New("failed request")
+	ErrNilClient        = errors.New("httpclient: nil client")
+	errTooManyRedirects = errors.New("stopped after 10 redirects")
 )
 
 func NewDalHttpClient(conf DalHttpClientConf) *DalHttpClient {
@@ -83,14 +92,22 @@ func NewDalHttpClient(conf DalHttpClientConf) *DalHttpClient {
 			Transport:     t,
 			CheckRedirect: checkRedirect,
 		},
-		dalLog: conf.DalLog,
+		dalLog:    conf.DalLog,
+		redaction: redact.Effective(conf.Redaction),
 	}
+}
+
+func (c *DalHttpClient) policy() *redact.Policy {
+	if c == nil {
+		return redact.DefaultPolicy()
+	}
+	return redact.Effective(c.redaction)
 }
 
 // checkRedirect 最多跟随 10 次；跨主机时删除 X-Api-Key（Authorization/Cookie 等仍由标准库剥离）。
 func checkRedirect(req *http.Request, via []*http.Request) error {
 	if len(via) >= 10 {
-		return errors.New("stopped after 10 redirects")
+		return errTooManyRedirects
 	}
 	if len(via) > 0 && req.URL.Hostname() != via[0].URL.Hostname() {
 		req.Header.Del("X-Api-Key")
@@ -203,15 +220,292 @@ func ctxErrWithLast(ctxErr, lastErr error) error {
 	return fmt.Errorf("%w (last err: %w)", ctxErr, lastErr)
 }
 
-// readResponseBody 成功响应最多 maxResponseBytes（MaxBytesReader）；非 2xx 最多
-// logutil.MaxLogBytes（LimitReader，超限不返回 MaxBytesError）。
-func readResponseBody(resp *http.Response) ([]byte, error) {
+// readResponseBody 成功响应最多读取 maxResponseBytes（MaxBytesReader）；
+// 非 2xx 最多读取 logutil.MaxLogBytes（LimitReader，超限不返回 MaxBytesError）。
+// 当 probeForLog 为 true（即开启 DAL 日志）且非 2xx 正好读满 logutil.MaxLogBytes 时，
+// 额外探测 1 字节以区分「恰好 256KiB 完整」「已截断」与「完整性未知」，探测错误绝不影响业务重试。
+func readResponseBody(resp *http.Response, probeForLog bool) (body []byte, truncated bool, originalLen int, incomplete bool, err error) {
 	defer resp.Body.Close()
 	if isSuccessStatus(resp.StatusCode) {
 		resp.Body = http.MaxBytesReader(nil, resp.Body, maxResponseBytes)
-		return io.ReadAll(resp.Body)
+		body, err = io.ReadAll(resp.Body)
+		return body, false, len(body), false, err
 	}
-	return io.ReadAll(io.LimitReader(resp.Body, int64(logutil.MaxLogBytes)))
+	body, err = io.ReadAll(io.LimitReader(resp.Body, int64(logutil.MaxLogBytes)))
+	if err != nil {
+		return body, false, len(body), false, err
+	}
+	if !probeForLog || len(body) < logutil.MaxLogBytes {
+		return body, false, len(body), false, nil
+	}
+
+	var probe [1]byte
+	n, probeErr := resp.Body.Read(probe[:1])
+	switch {
+	case n > 0:
+		return body, true, maxContentLength(resp.ContentLength, len(body)+n), false, nil
+	case errors.Is(probeErr, io.EOF):
+		return body, false, len(body), false, nil
+	default:
+		// (0, nil) 与 (0, 非 EOF 错误) 均视为完整性未知：仅在日志侧占位，不触发业务重试。
+		return body, false, maxContentLength(resp.ContentLength, len(body)), true, nil
+	}
+}
+
+func maxContentLength(contentLength int64, lowerBound int) int {
+	if contentLength > int64(lowerBound) && contentLength <= int64(math.MaxInt) {
+		return int(contentLength)
+	}
+	return lowerBound
+}
+
+func formatHeadersForLog(headers map[string]string, policy *redact.Policy) string {
+	if len(headers) == 0 {
+		return ""
+	}
+	noop := policy.IsNoop()
+	var sb strings.Builder
+	sb.Grow(len(headers) * 20)
+	for k, v := range headers {
+		sb.WriteByte('(')
+		sb.WriteString(k)
+		sb.WriteByte(':')
+		if !noop && policy.IsSensitiveHeader(k) {
+			sb.WriteString(redact.FilteredHeaderValue)
+		} else {
+			sb.WriteString(v)
+		}
+		sb.WriteString("),")
+	}
+	return sb.String()
+}
+
+func zapDataFields(policy *redact.Policy, jsonData []byte) []zap.Field {
+	if policy.IsNoop() {
+		return logutil.ZapTruncatedBytes("data", jsonData)
+	}
+	if len(jsonData) > logutil.MaxLogBytes {
+		return []zap.Field{
+			zap.String("data", redact.Placeholder(len(jsonData))),
+			zap.Bool("data_truncated", true),
+			zap.Int("data_size", len(jsonData)),
+		}
+	}
+	logged, _ := policy.RedactBody(redact.BodyInput{
+		Body:        string(jsonData),
+		OriginalLen: len(jsonData),
+		ContentType: "application/json",
+	})
+	logged, truncated, _ := logutil.TruncateString(logged)
+	return []zap.Field{
+		zap.String("data", logged),
+		zap.Bool("data_truncated", truncated),
+		zap.Int("data_size", len(jsonData)),
+	}
+}
+
+func zapResponseFields(policy *redact.Policy, resp *http.Response, bodyBytes []byte, truncated bool, originalLen int, incomplete bool) []zap.Field {
+	if policy.IsNoop() {
+		if len(bodyBytes) > logutil.MaxLogBytes {
+			return logutil.ZapTruncatedBytes("response", bodyBytes)
+		}
+		origLen := max(originalLen, len(bodyBytes))
+		return []zap.Field{
+			zap.ByteString("response", bodyBytes),
+			zap.Bool("response_truncated", truncated),
+			zap.Int("response_size", origLen),
+		}
+	}
+	if len(bodyBytes) > logutil.MaxLogBytes {
+		return []zap.Field{
+			zap.String("response", redact.Placeholder(len(bodyBytes))),
+			zap.Bool("response_truncated", true),
+			zap.Int("response_size", len(bodyBytes)),
+		}
+	}
+	origLen := max(originalLen, len(bodyBytes))
+	var contentType, contentEncoding string
+	var uncompressed bool
+	if resp != nil {
+		contentType = resp.Header.Get("Content-Type")
+		contentEncoding = resp.Header.Get("Content-Encoding")
+		uncompressed = resp.Uncompressed
+	}
+	logged, _ := policy.RedactBody(redact.BodyInput{
+		Body:            string(bodyBytes),
+		OriginalLen:     origLen,
+		ContentType:     contentType,
+		ContentEncoding: contentEncoding,
+		Uncompressed:    uncompressed,
+		Truncated:       truncated,
+		ReadErr:         incomplete,
+	})
+	logged, postTrunc, _ := logutil.TruncateString(logged)
+	return []zap.Field{
+		zap.String("response", logged),
+		zap.Bool("response_truncated", truncated || postTrunc),
+		zap.Int("response_size", origLen),
+	}
+}
+
+func buildExchangeLogFields(
+	policy *redact.Policy,
+	status int,
+	method string,
+	latency int64,
+	loggedURL string,
+	headerStr string,
+	jsonData []byte,
+	includeData bool,
+	resp *http.Response,
+	bodyBytes []byte,
+	truncated bool,
+	originalLen int,
+	incomplete bool,
+) []zap.Field {
+	logFields := []zap.Field{
+		zap.Int("status", status),
+		zap.String("method", method),
+		zap.Int64("latency_ms", latency),
+	}
+	logFields = append(logFields, logutil.ZapTruncatedString("path", loggedURL)...)
+	if includeData {
+		logFields = append(logFields, zapDataFields(policy, jsonData)...)
+	}
+	logFields = append(logFields, logutil.ZapTruncatedString("header", headerStr)...)
+	logFields = append(logFields, zapResponseFields(policy, resp, bodyBytes, truncated, originalLen, incomplete)...)
+	return logFields
+}
+
+func buildRetryWarnFields(policy *redact.Policy, attempt int, latency int64, loggedURL string, err error, fromReadBody bool) []zap.Field {
+	errField := zap.Error(err)
+	if !policy.IsNoop() {
+		kind := classifyRetryError(err)
+		if fromReadBody && kind == "transport_error" {
+			kind = "read_error"
+		}
+		errField = zap.String("error_kind", kind)
+	}
+	fields := []zap.Field{
+		zap.Int("attempt", attempt),
+		zap.Int64("latency_ms", latency),
+		errField,
+	}
+	return append(fields, logutil.ZapTruncatedString("path", loggedURL)...)
+}
+
+func classifyRetryError(err error) string {
+	if err == nil {
+		return "transport_error"
+	}
+	if errors.Is(err, context.Canceled) {
+		return "canceled"
+	}
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, os.ErrDeadlineExceeded) {
+		return "timeout"
+	}
+	if netErr, ok := errors.AsType[net.Error](err); ok && netErr.Timeout() {
+		return "timeout"
+	}
+	inner := unwrapURLErrors(err)
+	if inner != err {
+		if netErr, ok := errors.AsType[net.Error](inner); ok && netErr.Timeout() {
+			return "timeout"
+		}
+	}
+	if isRedirectError(err, inner) {
+		return "redirect_error"
+	}
+	if _, ok := errors.AsType[*net.DNSError](err); ok {
+		return "dns_error"
+	}
+	if isTLSError(err, inner) {
+		return "tls_error"
+	}
+	if opErr, ok := errors.AsType[*net.OpError](err); ok {
+		switch opErr.Op {
+		case "dial", "connect":
+			return "connect_error"
+		case "read":
+			return "read_error"
+		}
+	}
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		return "read_error"
+	}
+	return "transport_error"
+}
+
+func unwrapURLErrors(err error) error {
+	for {
+		ue, ok := errors.AsType[*url.Error](err)
+		if !ok || ue.Err == nil {
+			return err
+		}
+		err = ue.Err
+	}
+}
+
+func isRedirectError(err, inner error) bool {
+	if errors.Is(err, errTooManyRedirects) || errors.Is(err, http.ErrUseLastResponse) {
+		return true
+	}
+	if inner == nil {
+		return false
+	}
+	msg := inner.Error()
+	return strings.HasPrefix(msg, "failed to parse Location header ") || msg == "stopped after 10 redirects"
+}
+
+func isTLSError(err, inner error) bool {
+	if _, ok := errors.AsType[*tls.CertificateVerificationError](err); ok {
+		return true
+	}
+	if _, ok := errors.AsType[tls.RecordHeaderError](err); ok {
+		return true
+	}
+	if _, ok := errors.AsType[*tls.RecordHeaderError](err); ok {
+		return true
+	}
+	if _, ok := errors.AsType[tls.AlertError](err); ok {
+		return true
+	}
+	if _, ok := errors.AsType[*tls.ECHRejectionError](err); ok {
+		return true
+	}
+	if _, ok := errors.AsType[x509.CertificateInvalidError](err); ok {
+		return true
+	}
+	if _, ok := errors.AsType[x509.HostnameError](err); ok {
+		return true
+	}
+	if _, ok := errors.AsType[x509.UnknownAuthorityError](err); ok {
+		return true
+	}
+	if _, ok := errors.AsType[x509.SystemRootsError](err); ok {
+		return true
+	}
+	if _, ok := errors.AsType[x509.InsecureAlgorithmError](err); ok {
+		return true
+	}
+	if _, ok := errors.AsType[x509.ConstraintViolationError](err); ok {
+		return true
+	}
+	if _, ok := errors.AsType[x509.UnhandledCriticalExtension](err); ok {
+		return true
+	}
+	if opErr, ok := errors.AsType[*net.OpError](err); ok && opErr.Op == "remote error" {
+		if opErr.Err != nil && strings.HasPrefix(opErr.Err.Error(), "tls: ") {
+			return true
+		}
+	}
+	if inner != nil {
+		msg := inner.Error()
+		if strings.HasPrefix(msg, "tls: ") || strings.HasPrefix(msg, "x509: ") {
+			return true
+		}
+	}
+	return false
 }
 
 func failedRequest(status int) error {
@@ -264,46 +558,54 @@ func (c *DalHttpClient) PostJson(ctx context.Context, rawURL string, headers map
 	if err != nil {
 		return err
 	}
-	headerSb := strings.Builder{}
-	headerSb.Grow(len(headers) * 20)
 	for k, v := range headers {
 		req.Header.Set(k, v)
-		headerSb.WriteByte('(')
-		headerSb.WriteString(k)
-		headerSb.WriteByte(':')
-		headerSb.WriteString(v)
-		headerSb.WriteString("),")
 	}
 	if req.Header.Get("Content-Type") == "" {
 		req.Header.Set("Content-Type", "application/json")
 	}
 
-	start := time.Now()
+	var start time.Time
+	if c.dalLog != nil {
+		start = time.Now()
+	}
 	rawResponse, err := c.httpClient.Do(req)
 	if err != nil {
 		return err
 	}
 
-	bodyBytes, err := readResponseBody(rawResponse)
+	bodyBytes, truncated, originalLen, incomplete, err := readResponseBody(rawResponse, c.dalLog != nil)
 	if err != nil {
 		return wrapReadBody(err)
 	}
 
-	logFields := []zap.Field{
-		zap.Int("status", rawResponse.StatusCode),
-		zap.String("method", http.MethodPost),
-		zap.Int64("latency_ms", time.Since(start).Milliseconds()),
+	if c.dalLog != nil {
+		policy := c.policy()
+		logFields := buildExchangeLogFields(
+			policy,
+			rawResponse.StatusCode,
+			http.MethodPost,
+			time.Since(start).Milliseconds(),
+			policy.SanitizeURL(rawURL),
+			formatHeadersForLog(headers, policy),
+			jsonData,
+			true,
+			rawResponse,
+			bodyBytes,
+			truncated,
+			originalLen,
+			incomplete,
+		)
+		if !isSuccessStatus(rawResponse.StatusCode) {
+			c.warn(ctx, "PostJson", logFields...)
+		} else {
+			c.info(ctx, "PostJson", logFields...)
+		}
 	}
-	logFields = append(logFields, logutil.ZapTruncatedString("path", rawURL)...)
-	logFields = append(logFields, logutil.ZapTruncatedBytes("data", jsonData)...)
-	logFields = append(logFields, logutil.ZapTruncatedString("header", headerSb.String())...)
-	logFields = append(logFields, logutil.ZapTruncatedBytes("response", bodyBytes)...)
 
 	if !isSuccessStatus(rawResponse.StatusCode) {
-		c.warn(ctx, "PostJson", logFields...)
 		return failedRequest(rawResponse.StatusCode)
 	}
-	c.info(ctx, "PostJson", logFields...)
 	if resp == nil || rawResponse.StatusCode == http.StatusNoContent || len(bodyBytes) == 0 {
 		return nil
 	}
@@ -334,16 +636,16 @@ func (c *DalHttpClient) GetWithRetry(ctx context.Context, baseUrl string, params
 		fullURL = u.String()
 	}
 
-	headerSb := strings.Builder{}
-	headerSb.Grow(len(headers) * 20)
-	for k, v := range headers {
-		headerSb.WriteByte('(')
-		headerSb.WriteString(k)
-		headerSb.WriteByte(':')
-		headerSb.WriteString(v)
-		headerSb.WriteString("),")
+	var (
+		policy    *redact.Policy
+		loggedURL string
+		headerStr string
+	)
+	if c.dalLog != nil {
+		policy = c.policy()
+		loggedURL = policy.SanitizeURL(fullURL)
+		headerStr = formatHeadersForLog(headers, policy)
 	}
-	headerStr := headerSb.String()
 
 	attempts := max(maxAttempts, 1)
 	var lastErr error
@@ -356,9 +658,11 @@ func (c *DalHttpClient) GetWithRetry(ctx context.Context, baseUrl string, params
 			req.Header.Set(k, v)
 		}
 
-		start := time.Now()
+		var start time.Time
+		if c.dalLog != nil {
+			start = time.Now()
+		}
 		resp, err := c.httpClient.Do(req)
-		latency := time.Since(start).Milliseconds()
 		if err != nil {
 			lastErr = err
 			if ctx.Err() != nil {
@@ -369,21 +673,18 @@ func (c *DalHttpClient) GetWithRetry(ctx context.Context, baseUrl string, params
 			}
 			// The network-error retry path used to be completely silent
 			// (P3-4): warn once per retried attempt so operators can see the
-			// failed attempt (1-based), its latency and the underlying error.
-			warnFields := []zap.Field{
-				zap.Int("attempt", i+1),
-				zap.Int64("latency_ms", latency),
-				zap.Error(err),
+			// failed attempt (1-based), its latency and the safe error kind.
+			if c.dalLog != nil {
+				latency := time.Since(start).Milliseconds()
+				c.warn(ctx, "GetWithRetry", buildRetryWarnFields(policy, i+1, latency, loggedURL, err, false)...)
 			}
-			warnFields = append(warnFields, logutil.ZapTruncatedString("path", fullURL)...)
-			c.warn(ctx, "GetWithRetry", warnFields...)
 			if waitErr := waitRetry(ctx, retryWait(nil, i)); waitErr != nil {
 				return nil, ctxErrWithLast(waitErr, lastErr)
 			}
 			continue
 		}
 
-		bodyBytes, err := readResponseBody(resp)
+		bodyBytes, truncated, originalLen, incomplete, err := readResponseBody(resp, c.dalLog != nil)
 		if err != nil {
 			// MaxBytesError 不是瞬时故障：响应体已确定超限，重试也不会变小，
 			// 因此保持「立即返回、不打日志」。
@@ -394,35 +695,41 @@ func (c *DalHttpClient) GetWithRetry(ctx context.Context, baseUrl string, params
 			if i == attempts-1 {
 				break
 			}
-			// 与网络错误重试路径（P3-4）同级：重试前 Warn 一次，字段同款
-			// （attempt / latency_ms / error），避免这条 body 读取失败的重试路径静默。
-			warnFields := []zap.Field{
-				zap.Int("attempt", i+1),
-				zap.Int64("latency_ms", latency),
-				zap.Error(err),
+			// 与网络错误重试路径（P3-4）同级：重试前 Warn 一次，避免这条 body 读取失败的重试路径静默。
+			if c.dalLog != nil {
+				latency := time.Since(start).Milliseconds()
+				c.warn(ctx, "GetWithRetry", buildRetryWarnFields(policy, i+1, latency, loggedURL, err, true)...)
 			}
-			warnFields = append(warnFields, logutil.ZapTruncatedString("path", fullURL)...)
-			c.warn(ctx, "GetWithRetry", warnFields...)
 			if waitErr := waitRetry(ctx, retryWait(nil, i)); waitErr != nil {
 				return nil, ctxErrWithLast(waitErr, lastErr)
 			}
 			continue
 		}
 
-		logFields := []zap.Field{
-			zap.Int("status", resp.StatusCode),
-			zap.String("method", http.MethodGet),
-			zap.Int64("latency_ms", latency),
-		}
-		logFields = append(logFields, logutil.ZapTruncatedString("path", fullURL)...)
-		logFields = append(logFields, logutil.ZapTruncatedString("header", headerStr)...)
-		logFields = append(logFields, logutil.ZapTruncatedBytes("response", bodyBytes)...)
-		// F-27：重试类失败状态与网络错误路径（P3-4）同为 Warn 级，
-		// 便于基于级别的告警捕捉重试风暴；成功与其余 4xx 保持 Info。
-		if isRetryableStatus(resp.StatusCode) {
-			c.warn(ctx, "GetWithRetry", logFields...)
-		} else {
-			c.info(ctx, "GetWithRetry", logFields...)
+		if c.dalLog != nil {
+			latency := time.Since(start).Milliseconds()
+			logFields := buildExchangeLogFields(
+				policy,
+				resp.StatusCode,
+				http.MethodGet,
+				latency,
+				loggedURL,
+				headerStr,
+				nil,
+				false,
+				resp,
+				bodyBytes,
+				truncated,
+				originalLen,
+				incomplete,
+			)
+			// F-27：重试类失败状态与网络错误路径（P3-4）同为 Warn 级，
+			// 便于基于级别的告警捕捉重试风暴；成功与其余 4xx 保持 Info。
+			if isRetryableStatus(resp.StatusCode) {
+				c.warn(ctx, "GetWithRetry", logFields...)
+			} else {
+				c.info(ctx, "GetWithRetry", logFields...)
+			}
 		}
 
 		if isSuccessStatus(resp.StatusCode) {

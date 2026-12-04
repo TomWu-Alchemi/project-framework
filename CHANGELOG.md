@@ -12,11 +12,12 @@
 
 ---
 
-## [Unreleased]
+## [v0.0.7] - 2026-12-04
 
 ### 不兼容变更（Breaking）
 
 - **`logger.InitConfig` 新增 `Level` 字段**：公开函数签名与具名字段字面量（如 `InitConfig{JSON: true}`）保持兼容；非具名（位置式）结构体字面量会因新增字段编译失败，须改为具名字段初始化。
+- **`logger.Config` / `httpclient.DalHttpClientConf` 新增 `Redaction` 字段**：公开函数签名与具名字段字面量保持兼容；非具名（位置式）结构体字面量会因新增字段编译失败，须改为具名字段初始化。
 
 ### 新增
 
@@ -25,6 +26,11 @@
 - **通道标识**：五类日志（`info` / `error` / `access` / `panic` / `dal`）在全部输出模式（stdout / file / both，JSON / Console）下自动携带 `channel` 字段。
 - **`request_id` 全链路**：Gin 访问日志与 Recovery（含 `brokenPipe`）、GORM（`Info` / `Warn` / `Error` / `Trace`）、`DalHttpClient`（`PostJson` / `GetWithRetry`）、`NatsRpcAccessLog`（访问、Recovery 与 `GetRecoveryLog() == nil` 回退分支）及 `CacheProxy`（8 处错误/告警/panic 日志）在 `ctx` 含请求 ID 时自动输出 `request_id`。
 - **GORM SQL 截断字段**：超过 256KiB 的 SQL 截断后输出 `sql`、`sql_truncated`、`sql_size`，与访问日志共用 `logutil.MaxLogBytes` 上限。
+- **`redact` 独立脱敏包**：新增 `redact.Config`（`DisableDefault` / `ExtraHeaders` / `ExtraFields` / 三态 `FallbackFields`）、只读且并发安全的 `redact.Policy`、`redact.Compile`、`redact.DefaultPolicy`、`redact.Effective`、`redact.Placeholder`，以及统一媒体类型分派（JSON / `*/*+json` / Form / 未识别类型兜底）、URL（userinfo / 敏感 Query / fragment）清理、NATS Data 脱敏与多字段文本兜底引擎；`logger`、`httpclient`、`rpc` 共用同一策略，`httpclient` 无需反向依赖 `logger`。
+- **`logger.Config.Redaction`**：`GinzapWithConfig` 可注入自定义 `*redact.Policy`，`nil` 时使用 `redact.DefaultPolicy()`。
+- **`logger.RecoveryConfig` 与 `logger.CustomRecoveryWithConfig`**：可配置 `Stack`、`Recovery` 与 `Redaction`；原 `RecoveryWithZap` / `CustomRecoveryWithZap` 签名不变，内部使用默认安全基线。
+- **`httpclient.DalHttpClientConf.Redaction`**：DAL 日志可注入自定义策略，`nil` 时使用 `redact.DefaultPolicy()`；未注入 `DalLog` 时不产生脱敏开销。
+- **`rpc.AccessLogConfig` 与 `rpc.NatsRpcAccessLogWithConfig`**：可配置 `Redaction` 与 `AllowRawUnparsedData`；`NatsRpcAccessLog` 签名不变，内部使用默认安全基线（`AllowRawUnparsedData: false`）。
 
 ### 行为变更（签名不变，语义已变，必须核对）
 
@@ -34,6 +40,9 @@
 4. **`cacheproxy` 日志改结构化**：8 处错误/告警/panic 日志改为结构化输出（`key`，以及 `error` 或 `panic` + `stack`），并附 `request_id`；`msg` 统一为 `cacheproxy force setData failed`、`cacheproxy corrupted value treated as miss`、`cacheproxy setData panic`、`cacheproxy async setData failed`、`cacheproxy refresh panic`、`cacheproxy refresh getResource failed`、`cacheproxy refresh setData failed`、`cacheproxy getter panic recovered`；`p.log == nil` 时回退 `logger.GetLogger()`（未初始化时静默）。
 5. **GORM `Trace` 日志 SQL 截断与字段新增**：超过 256KiB 的 SQL 将截断，并新增 `sql_truncated`、`sql_size` 字段；只要 `ctx` 含 `request_id` 即自动附带，`l.Context = nil` 不再关闭 `request_id` 提取，仅控制自定义字段。
 6. **各适配器在 `ctx` 含 `request_id` 时自动输出 `"request_id"` 字段**：未调用 `logger.WithRequestID` 的存量代码无影响；不要把 `request_id` 提前 `.With(...)` 绑死在传入适配器的 logger 上，以免产生重复 key。
+7. **`logger.Ginzap` / `Recovery`（默认基线下）**：① 非法 `application/x-www-form-urlencoded` 载荷（缺 `=` 或百分比转义非法）由原回显改为 fail-closed 输出 `[filtered len=N]` 占位；② `"null..."` 前缀（如 `nullable` / `null123`）不再被误判为空值，仅完整 `null` 字面量按空值处理；③ 派生字段保护——把 `User-Agent` / `X-Forwarded-For` / `Host` / `Transfer-Encoding` 配入 `ExtraHeaders` 后，同步脱敏独立的 `user-agent` / `ip` 字段与 `DumpRequest` 写出的 `Host`、`Transfer-Encoding` 行，避免经由派生字段侧信道泄漏。
+8. **`httpclient.DalHttpClient`（重要行为变更）**：DAL 日志默认启用安全基线脱敏——敏感 Header、`path` 中的 userinfo / 敏感 Query / fragment、请求与响应 JSON 敏感字段均自动脱敏；重试 `Warn` 日志在策略非 `noop` 时改为记录安全分类 `error_kind`（`timeout` / `canceled` / `redirect_error` / `dns_error` / `tls_error` / `connect_error` / `read_error` / `transport_error`），不再输出可能回显原始 URL 的 `zap.Error(err)`（业务调用方拿到的返回值仍为未修改的原始 `err`）；DAL 日志开启时非 2xx 响应读满 256KiB 且探测到截断、或载荷超过 256KiB 时输出 `[filtered len=N]`，`response_truncated` / `response_size` 保持原始长度口径；默认 `http.Transport` 自动解压 gzip 后按明文脱敏，仍处于压缩态（如 `br` / `zstd`）的响应体输出占位符。
+9. **`rpc.NatsRpcAccessLog`（重要行为变更）**：访问与 Recovery 日志默认启用安全基线脱敏——敏感 Header 掩码为 `[FILTERED]`、JSON `Data` 递归脱敏；非 JSON / 解析失败或超 256KiB 的 `Data` 默认 fail-closed 输出 `[filtered len=N]` 占位符（`data_truncated` / `data_size` 保留原始字节数）。内网排查需还原原文时改用 `NatsRpcAccessLogWithConfig` 显式开启。
 
 ### 迁移清单
 
@@ -44,6 +53,11 @@
 5. 改用具名字段初始化 `InitConfig`（新增 `Level` 字段会使位置式结构体字面量编译失败）。
 6. 更新日志检索与告警规则：在日志平台为 `channel` 与 `request_id` 建立索引；核对 `cacheproxy` 8 条新 `msg`、NATS RPC 回退分支的 `[Recovery from rpc panic]` 文案，以及 GORM 日志新增的 `sql_truncated` / `sql_size` 字段。
 7. 使用 GORM 自定义 `Logger.Context` 时核对顶层同名覆盖语义：回调中显式输出的顶层 `request_id` 优先，自动字段不会重复追加；`zap.Namespace` 内的同名字段不覆盖顶层，`zap.Inline` 无法静态枚举 key，应避免在其中输出与自动关联字段同名的顶层字段。
+8. 统一日志脱敏默认开启：核对日志检索、告警与审计规则中依赖访问日志 / DAL / RPC 原文的字段。`Authorization` / `Cookie` / `Set-Cookie` / `X-Api-Key` / `Proxy-Authorization` / `Www-Authenticate` 变为 `[FILTERED]`，`password` 等敏感字段变为 `******`，fail-closed 载荷变为 `[filtered len=N]`；原先基于 `password` 单关键字兜底的检索规则需同步扩展。
+9. 需追加业务敏感字段时，在启动期调用 `redact.Compile(redact.Config{ExtraHeaders: ..., ExtraFields: ...})`，把返回的 `*redact.Policy` 传给 `logger.Config.Redaction` / `logger.RecoveryConfig.Redaction` / `httpclient.DalHttpClientConf.Redaction` / `rpc.AccessLogConfig.Redaction`。`*redact.Policy` 只读且并发安全，进程内编译一次即可复用；须检查 `Compile` 返回的 error（空/纯空白条目、非法 Header token、生效兜底字段非 ASCII 或长度 < 2）。
+10. 内网排查或需还原明文时显式关闭脱敏：`plain, _ := redact.Compile(redact.Config{DisableDefault: true})` 后传入上述四个 `Redaction` 字段。此时策略为 `noop`，URL 清理与 `error_kind` 归类一并关闭；仅需关闭纯文本兜底（未识别媒体类型保持原文）时改传 `redact.Config{FallbackFields: []string{}}`，压缩体 / 非法 `Content-Type` / 截断 / 非法 JSON/Form 仍会占位。
+11. NATS RPC 需要记录非 JSON 明文 `Data` 时设置 `rpc.AccessLogConfig{AllowRawUnparsedData: true}`（仍会经敏感值兜底扫描）；需要完全明文（含 Header 与 JSON 字段）时，须同时使用 `DisableDefault: true` 编译的策略并设置 `AllowRawUnparsedData: true`。`noop` + `AllowRawUnparsedData: false` 下，非 JSON 与超 256KiB 的 `Data` 仍会占位。
+12. 改用具名字段初始化 `logger.Config` 与 `httpclient.DalHttpClientConf`（新增 `Redaction` 字段会使位置式结构体字面量编译失败）。
 
 ---
 

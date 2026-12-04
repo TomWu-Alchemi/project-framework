@@ -677,7 +677,7 @@ func TestHeaderLogObject_MatchesLegacyEncoding(t *testing.T) {
 				before := cloneHeader(tc.hdr)
 
 				oldOut := encodeOneField(t, ec.make(), zap.Any("headers", filterSensitiveHeaders(tc.hdr)))
-				newOut := encodeOneField(t, ec.make(), zap.Object("headers", headerLogObject(tc.hdr)))
+				newOut := encodeOneField(t, ec.make(), zap.Object("headers", headerLogObject{headers: tc.hdr}))
 
 				if !reflect.DeepEqual(tc.hdr, before) {
 					t.Fatalf("encoding must not mutate the source header:\n got %#v\nwant %#v", tc.hdr, before)
@@ -718,11 +718,11 @@ func TestHeaderLogObject_DoesNotMutateHeader(t *testing.T) {
 	h.Set("X-Trace-Id", "trace-keep")
 	before := cloneHeader(h)
 
-	first := encodeOneField(t, zapcore.NewJSONEncoder(productionEncoderCfg()), zap.Object("headers", headerLogObject(h)))
+	first := encodeOneField(t, zapcore.NewJSONEncoder(productionEncoderCfg()), zap.Object("headers", headerLogObject{headers: h}))
 	if !reflect.DeepEqual(h, before) {
 		t.Fatalf("first encode mutated header:\n got %#v\nwant %#v", h, before)
 	}
-	second := encodeOneField(t, zapcore.NewJSONEncoder(productionEncoderCfg()), zap.Object("headers", headerLogObject(h)))
+	second := encodeOneField(t, zapcore.NewJSONEncoder(productionEncoderCfg()), zap.Object("headers", headerLogObject{headers: h}))
 	if !reflect.DeepEqual(h, before) {
 		t.Fatalf("second encode mutated header:\n got %#v\nwant %#v", h, before)
 	}
@@ -785,7 +785,7 @@ func TestHeaderLogObject_SortMatchesJSONMarshalByteOrder(t *testing.T) {
 	}
 
 	oldOut := encodeOneField(t, zapcore.NewJSONEncoder(productionEncoderCfg()), zap.Any("headers", filterSensitiveHeaders(h)))
-	newOut := encodeOneField(t, zapcore.NewJSONEncoder(productionEncoderCfg()), zap.Object("headers", headerLogObject(h)))
+	newOut := encodeOneField(t, zapcore.NewJSONEncoder(productionEncoderCfg()), zap.Object("headers", headerLogObject{headers: h}))
 
 	if oldOut != newOut {
 		t.Fatalf("33-key JSON output must be byte-identical\nold=%s\nnew=%s", oldOut, newOut)
@@ -802,17 +802,20 @@ func TestHeaderLogObject_SortMatchesJSONMarshalByteOrder(t *testing.T) {
 	}
 }
 
-// P-1.4：isSensitiveHeader 只认 sensitiveHeaders 集合中的 canonical 拼写，
-// 与旧 filterSensitiveHeaders 的判定保持一致（非 canonical 拼写不命中）。
-func TestIsSensitiveHeader_CanonicalOnly(t *testing.T) {
-	for _, name := range []string{"Authorization", "Cookie", "Set-Cookie", "X-Api-Key", "Proxy-Authorization", "Www-Authenticate"} {
+// isSensitiveHeader 委托给 redact.DefaultPolicy().IsSensitiveHeader（大小写不敏感，
+// canonical 拼写走零分配快速路径，非 canonical 拼写自动规范化后匹配）。
+func TestIsSensitiveHeader_CaseInsensitive(t *testing.T) {
+	for _, name := range []string{
+		"Authorization", "Cookie", "Set-Cookie", "X-Api-Key", "Proxy-Authorization", "Www-Authenticate",
+		"X-API-Key", "WWW-Authenticate", "authorization",
+	} {
 		if !isSensitiveHeader(name) {
 			t.Errorf("%q must be sensitive", name)
 		}
 	}
-	for _, name := range []string{"X-API-Key", "WWW-Authenticate", "authorization", "X-Trace-Id", ""} {
+	for _, name := range []string{"X-Trace-Id", ""} {
 		if isSensitiveHeader(name) {
-			t.Errorf("%q must NOT be sensitive (non-canonical/plain)", name)
+			t.Errorf("%q must NOT be sensitive", name)
 		}
 	}
 }
