@@ -205,6 +205,7 @@ func initLoggerWithConfig(cfg LoggerConfig) {
 	settings := loggerSettings{
 		json:          cfg.JSON,
 		disableCaller: cfg.DisableCaller,
+		level:         zapcore.DebugLevel,
 		channels:      make(map[Channel]channelSettings, len(logChannels)),
 	}
 	for _, channel := range logChannels {
@@ -251,10 +252,11 @@ func initLogger(settings loggerSettings) {
 	}
 
 	lowPriority := zap.LevelEnablerFunc(func(lvl zapcore.Level) bool {
-		return lvl < zap.WarnLevel
+		return lvl >= settings.level && lvl < zap.WarnLevel
 	})
+	highLevel := max(settings.level, zap.WarnLevel)
 	highPriority := zap.LevelEnablerFunc(func(lvl zapcore.Level) bool {
-		return lvl >= zap.WarnLevel
+		return lvl >= highLevel
 	})
 
 	rt := &loggerRuntime{
@@ -264,8 +266,9 @@ func initLogger(settings loggerSettings) {
 	stdout := zapcore.AddSync(os.Stdout)
 	newCore := func(channel Channel, level zapcore.LevelEnabler) zapcore.Core {
 		log := settings.channels[channel]
+		channelField := []zap.Field{zap.String("channel", string(channel))}
 		if log.output == OutputStdout {
-			return zapcore.NewCore(encoder.Clone(), stdout, level)
+			return zapcore.NewCore(encoder.Clone(), stdout, level).With(channelField)
 		}
 
 		rt.writers = append(rt.writers, log.writer)
@@ -285,7 +288,7 @@ func initLogger(settings loggerSettings) {
 		if log.output == OutputBoth {
 			sink = zapcore.NewMultiWriteSyncer(sink, stdout)
 		}
-		return zapcore.NewCore(encoder.Clone(), sink, level)
+		return zapcore.NewCore(encoder.Clone(), sink, level).With(channelField)
 	}
 
 	infoCore := newCore(ChannelInfo, lowPriority)

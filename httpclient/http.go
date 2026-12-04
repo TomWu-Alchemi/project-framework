@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/TomWu-Alchemi/project-framework/internal/logctx"
 	"github.com/TomWu-Alchemi/project-framework/internal/logutil"
 	"github.com/bytedance/sonic"
 	"go.uber.org/zap"
@@ -227,21 +228,21 @@ func wrapReadBody(err error) error {
 // info 在 DalLog 非 nil 时打一条 Info 级 DAL 日志。
 // DalLog == nil 表示**不记录任何 DAL 日志**（显式 opt-in，见 DalHttpClientConf.DalLog），
 // 此情况下静默返回，不写日志、不占用全局日志通道。
-func (c *DalHttpClient) info(msg string, fields ...zap.Field) {
+func (c *DalHttpClient) info(ctx context.Context, msg string, fields ...zap.Field) {
 	if c.dalLog == nil {
 		return
 	}
-	c.dalLog.Info(msg, fields...)
+	c.dalLog.Info(msg, logctx.AppendFields(fields, ctx)...)
 }
 
 // warn 在 DalLog 非 nil 时打一条 Warn 级 DAL 日志。
 // DalLog == nil 表示**不记录任何 DAL 日志**（显式 opt-in，见 DalHttpClientConf.DalLog），
 // 此情况下静默返回，不写日志、不占用全局日志通道。
-func (c *DalHttpClient) warn(msg string, fields ...zap.Field) {
+func (c *DalHttpClient) warn(ctx context.Context, msg string, fields ...zap.Field) {
 	if c.dalLog == nil {
 		return
 	}
-	c.dalLog.Warn(msg, fields...)
+	c.dalLog.Warn(msg, logctx.AppendFields(fields, ctx)...)
 }
 
 // PostJson marshals data as JSON, POSTs it to rawURL and, unless resp is nil
@@ -299,10 +300,10 @@ func (c *DalHttpClient) PostJson(ctx context.Context, rawURL string, headers map
 	logFields = append(logFields, logutil.ZapTruncatedBytes("response", bodyBytes)...)
 
 	if !isSuccessStatus(rawResponse.StatusCode) {
-		c.warn("PostJson", logFields...)
+		c.warn(ctx, "PostJson", logFields...)
 		return failedRequest(rawResponse.StatusCode)
 	}
-	c.info("PostJson", logFields...)
+	c.info(ctx, "PostJson", logFields...)
 	if resp == nil || rawResponse.StatusCode == http.StatusNoContent || len(bodyBytes) == 0 {
 		return nil
 	}
@@ -375,7 +376,7 @@ func (c *DalHttpClient) GetWithRetry(ctx context.Context, baseUrl string, params
 				zap.Error(err),
 			}
 			warnFields = append(warnFields, logutil.ZapTruncatedString("path", fullURL)...)
-			c.warn("GetWithRetry", warnFields...)
+			c.warn(ctx, "GetWithRetry", warnFields...)
 			if waitErr := waitRetry(ctx, retryWait(nil, i)); waitErr != nil {
 				return nil, ctxErrWithLast(waitErr, lastErr)
 			}
@@ -401,7 +402,7 @@ func (c *DalHttpClient) GetWithRetry(ctx context.Context, baseUrl string, params
 				zap.Error(err),
 			}
 			warnFields = append(warnFields, logutil.ZapTruncatedString("path", fullURL)...)
-			c.warn("GetWithRetry", warnFields...)
+			c.warn(ctx, "GetWithRetry", warnFields...)
 			if waitErr := waitRetry(ctx, retryWait(nil, i)); waitErr != nil {
 				return nil, ctxErrWithLast(waitErr, lastErr)
 			}
@@ -419,9 +420,9 @@ func (c *DalHttpClient) GetWithRetry(ctx context.Context, baseUrl string, params
 		// F-27：重试类失败状态与网络错误路径（P3-4）同为 Warn 级，
 		// 便于基于级别的告警捕捉重试风暴；成功与其余 4xx 保持 Info。
 		if isRetryableStatus(resp.StatusCode) {
-			c.warn("GetWithRetry", logFields...)
+			c.warn(ctx, "GetWithRetry", logFields...)
 		} else {
-			c.info("GetWithRetry", logFields...)
+			c.info(ctx, "GetWithRetry", logFields...)
 		}
 
 		if isSuccessStatus(resp.StatusCode) {

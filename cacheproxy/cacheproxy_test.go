@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/TomWu-Alchemi/project-framework/logger"
 	"github.com/redis/go-redis/v9"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zaptest/observer"
@@ -333,7 +334,8 @@ func TestGetHit_WithLogger_ObservesSetError(t *testing.T) {
 	p := newCacheProxy(&redis.Client{}, WithLogger(zap.New(core)))
 	p.cache = &failSetCache{memCache: newMemCache(), err: errors.New("redis down")}
 
-	got, hit, err := p.GetHit(t.Context(), CacheContext{NeedForceRefresh: true}, "k", SingleGetterFunc(
+	ctx := logger.WithRequestID(t.Context(), "req-cache-force-err")
+	got, hit, err := p.GetHit(ctx, CacheContext{NeedForceRefresh: true}, "k", SingleGetterFunc(
 		func(context.Context, string) (string, bool, error) {
 			return "fresh", false, nil
 		}))
@@ -344,8 +346,12 @@ func TestGetHit_WithLogger_ObservesSetError(t *testing.T) {
 	if len(logs) == 0 {
 		t.Fatal("expected injected logger to observe setData error")
 	}
-	if !strings.Contains(logs[0].Message, "cacheProxy force setData err") {
+	if logs[0].Message != "cacheproxy force setData failed" {
 		t.Fatalf("unexpected log message %q", logs[0].Message)
+	}
+	fields := logs[0].ContextMap()
+	if fields["key"] != "k" || !strings.Contains(fmt.Sprint(fields["error"]), "redis down") || fields["request_id"] != "req-cache-force-err" {
+		t.Fatalf("unexpected log fields: %v", fields)
 	}
 }
 
@@ -766,7 +772,8 @@ func TestGetHit_CorruptedValueTreatedAsMiss(t *testing.T) {
 	}
 
 	var calls atomic.Int32
-	got, hit, err := p.GetHit(t.Context(), CacheContext{}, "k", SingleGetterFunc(
+	ctx := logger.WithRequestID(t.Context(), "req-cache-corrupt")
+	got, hit, err := p.GetHit(ctx, CacheContext{}, "k", SingleGetterFunc(
 		func(context.Context, string) (string, bool, error) {
 			calls.Add(1)
 			return newVal, false, nil
@@ -780,8 +787,12 @@ func TestGetHit_CorruptedValueTreatedAsMiss(t *testing.T) {
 	if len(logs) != 1 {
 		t.Fatalf("坏值 Warn 输出次数=%d, want 1", len(logs))
 	}
-	if !strings.Contains(logs[0].Message, "treated as miss") || !strings.Contains(logs[0].Message, "key(k) size(5)") {
+	if logs[0].Message != "cacheproxy corrupted value treated as miss" {
 		t.Fatalf("unexpected log message %q", logs[0].Message)
+	}
+	fields := logs[0].ContextMap()
+	if fields["key"] != "k" || !strings.Contains(fmt.Sprint(fields["error"]), "key(k) size(5)") || fields["request_id"] != "req-cache-corrupt" {
+		t.Fatalf("unexpected log fields: %v", fields)
 	}
 
 	// 回源结果异步写回（自愈）

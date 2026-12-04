@@ -176,24 +176,36 @@ func NewNatsService(config ServiceConfig) (*NatsService, func(), error) {
 }
 
 func NatsRpcAccessLog(fn func(context.Context, micro.Request)) func(context.Context, micro.Request) {
+	return natsRpcAccessLog(fn, logger.GetAccessLog, logger.GetRecoveryLog, logger.GetLogger)
+}
+
+func natsRpcAccessLog(
+	fn func(context.Context, micro.Request),
+	getAccess, getRecovery, getFallback func() *zap.Logger,
+) func(context.Context, micro.Request) {
 	return func(ctx context.Context, rawReq micro.Request) {
 		defer func() {
 			if r := recover(); r != nil {
-				rec := logger.GetRecoveryLog()
-				if rec != nil {
+				if rec := getRecovery(); rec != nil {
 					fields := []zap.Field{
 						zap.Time("time", time.Now()),
 						zap.Any("error", r),
 						zap.String("stack", string(debug.Stack())),
 					}
 					fields = append(fields, truncatedPayloadFields(rawReq)...)
+					fields = append(fields, logger.ContextFields(ctx)...)
 					rec.Error("[Recovery from rpc panic]", fields...)
-				} else {
+				} else if fb := getFallback(); fb != nil {
 					// recovery log 未注入时回退全局 logger（对齐本文件 logStackedError
 					// 的「nil 回退全局」模式），保留 error(panic 值) / path / stack
-					// 三个排障关键信息；全局 logger 未初始化时该调用静默。
-					logger.Errorf("[Recovery from rpc panic] error(%v) path(%s) stack(%s)",
-						r, rawReq.Subject(), string(debug.Stack()))
+					// 与请求上下文字段；全局 logger 未初始化时该调用静默。
+					fields := []zap.Field{
+						zap.Any("error", r),
+						zap.String("path", rawReq.Subject()),
+						zap.String("stack", string(debug.Stack())),
+					}
+					fields = append(fields, logger.ContextFields(ctx)...)
+					fb.Error("[Recovery from rpc panic]", fields...)
 				}
 				_ = rawReq.Error("500", "internal error", nil)
 			}
@@ -201,9 +213,10 @@ func NatsRpcAccessLog(fn func(context.Context, micro.Request)) func(context.Cont
 
 		start := time.Now()
 		fn(ctx, rawReq)
-		if access := logger.GetAccessLog(); access != nil {
+		if access := getAccess(); access != nil {
 			fields := truncatedPayloadFields(rawReq)
 			fields = append(fields, zap.Int64("latency_ms", time.Since(start).Milliseconds()))
+			fields = append(fields, logger.ContextFields(ctx)...)
 			access.Info("nats-rpc", fields...)
 		}
 	}

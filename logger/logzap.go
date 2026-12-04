@@ -238,8 +238,11 @@ func GinzapWithConfig(logger ZapLogger, conf *Config) gin.HandlerFunc {
 				)
 			}
 
+			ctxFields := ContextFields(c.Request.Context())
 			if conf.Context != nil {
-				fields = append(fields, conf.Context(c)...)
+				fields = append(fields, mergeContextFields(ctxFields, conf.Context(c))...)
+			} else if len(ctxFields) > 0 {
+				fields = append(fields, ctxFields...)
 			}
 
 			if len(c.Errors) > 0 {
@@ -681,11 +684,16 @@ func CustomRecoveryWithZap(logger ZapLogger, stack bool, recovery gin.RecoveryFu
 				reqCopy.URL.RawQuery = filterSensitiveQuery(reqCopy.URL.RawQuery)
 				reqCopy.RequestURI = reqCopy.URL.RequestURI()
 				httpRequest, _ := httputil.DumpRequest(reqCopy, false)
+				ctxFields := ContextFields(c.Request.Context())
 				if brokenPipe {
-					logger.Error(c.Request.URL.Path,
+					fields := []zap.Field{
 						zap.Any("error", err),
 						zap.String("request", string(httpRequest)),
-					)
+					}
+					if len(ctxFields) > 0 {
+						fields = append(fields, ctxFields...)
+					}
+					logger.Error(c.Request.URL.Path, fields...)
 					if e, ok := err.(error); ok {
 						_ = c.Error(e)
 					} else {
@@ -695,20 +703,18 @@ func CustomRecoveryWithZap(logger ZapLogger, stack bool, recovery gin.RecoveryFu
 					return
 				}
 
-				if stack {
-					logger.Error("[Recovery from panic]",
-						zap.Time("time", time.Now()),
-						zap.Any("error", err),
-						zap.String("request", string(httpRequest)),
-						zap.String("stack", string(debug.Stack())),
-					)
-				} else {
-					logger.Error("[Recovery from panic]",
-						zap.Time("time", time.Now()),
-						zap.Any("error", err),
-						zap.String("request", string(httpRequest)),
-					)
+				fields := []zap.Field{
+					zap.Time("time", time.Now()),
+					zap.Any("error", err),
+					zap.String("request", string(httpRequest)),
 				}
+				if stack {
+					fields = append(fields, zap.String("stack", string(debug.Stack())))
+				}
+				if len(ctxFields) > 0 {
+					fields = append(fields, ctxFields...)
+				}
+				logger.Error("[Recovery from panic]", fields...)
 				recovery(c, err)
 			}
 		}()

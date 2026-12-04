@@ -95,7 +95,7 @@ func WithFetchTimeout(d time.Duration) Option {
 type CacheProxy struct {
 	cache    Cache
 	getGroup *singleflight.Group
-	log      *zap.Logger // nil => 回退全局 logger.Errorf/Warnf
+	log      *zap.Logger // nil => 回退全局 logger.GetLogger()
 
 	// fetchTimeout 是回源（singleflight 执行体）的超时上限（F-9），proxy 级全局配置。
 	// 通过 Init(rdb, WithFetchTimeout(d)) 设置；构造时与 getResource 读取时都会用
@@ -191,7 +191,7 @@ func (p *CacheProxy) GetHit(ctx context.Context, c CacheContext, key string, get
 		// WithoutCancel 与 miss 异步写 / 刷新路径对称（F-25）：保留调用方 values
 		// （trace 等），且同步写不随请求取消中断。
 		if err = p.setData(context.WithoutCancel(ctx), c, key, data, needFastRequery); err != nil {
-			p.errorf("cacheProxy force setData err: %v", err)
+			p.logError(ctx, "cacheproxy force setData failed", zap.String("key", key), zap.Error(err))
 		}
 		return data, false, nil
 	}
@@ -205,7 +205,7 @@ func (p *CacheProxy) GetHit(ctx context.Context, c CacheContext, key string, get
 		if !errors.Is(err, ErrCorruptedValue) {
 			return "", false, err
 		}
-		p.warnf("cacheProxy corrupted value treated as miss: %v", err)
+		p.logWarn(ctx, "cacheproxy corrupted value treated as miss", zap.String("key", key), zap.Error(err))
 		exist = false
 	}
 	if !exist {
@@ -220,11 +220,15 @@ func (p *CacheProxy) GetHit(ctx context.Context, c CacheContext, key string, get
 		go func() {
 			defer func() {
 				if r := recover(); r != nil {
-					p.errorf("cacheProxy setData panic: %v", r)
+					p.logError(writeCtx, "cacheproxy setData panic",
+						zap.String("key", key),
+						zap.Any("panic", r),
+						zap.String("stack", string(debug.Stack())),
+					)
 				}
 			}()
 			if setErr := p.setData(writeCtx, c, key, data, needFastRequery); setErr != nil {
-				p.errorf("cacheProxy setErr: %v", setErr)
+				p.logError(writeCtx, "cacheproxy async setData failed", zap.String("key", key), zap.Error(setErr))
 			}
 		}()
 		return data, false, nil
@@ -236,25 +240,29 @@ func (p *CacheProxy) GetHit(ctx context.Context, c CacheContext, key string, get
 		}
 		// 过期刷新：同一 key 同时最多一个刷新 goroutine（F-10）
 		if p.tryStartRefresh(key) {
+			// 刷新上下文用 WithoutCancel：保留调用方 values（trace 等）且不随请求取消中断（F-11）；
+			// getResource 内部仍会剥离取消并施加 fetchTimeout 超时（F-9）。
+			newCtx := context.WithoutCancel(ctx)
 			go func() {
 				// defer 顺序（后注册先执行）：先 recover 捕获 panic，再 endRefresh 释放刷新权，
 				// 因此正常返回与 panic 两条路径都会释放，不会把 key 永久锁在 refreshing 中。
 				defer p.endRefresh(key)
 				defer func() {
 					if r := recover(); r != nil {
-						p.errorf("cacheProxy refresh panic: %v", r)
+						p.logError(newCtx, "cacheproxy refresh panic",
+							zap.String("key", key),
+							zap.Any("panic", r),
+							zap.String("stack", string(debug.Stack())),
+						)
 					}
 				}()
-				// 刷新上下文用 WithoutCancel：保留调用方 values（trace 等）且不随请求取消中断（F-11）；
-				// getResource 内部仍会剥离取消并施加 fetchTimeout 超时（F-9）。
-				newCtx := context.WithoutCancel(ctx)
 				data, needFastRequery, err2 := p.getResource(newCtx, key, getter)
 				if err2 != nil {
-					p.errorf("cacheProxy refresh getResource err: %v", err2)
+					p.logError(newCtx, "cacheproxy refresh getResource failed", zap.String("key", key), zap.Error(err2))
 					return
 				}
 				if err2 = p.setData(newCtx, c, key, data, needFastRequery); err2 != nil {
-					p.errorf("cacheProxy refresh setData err: %v", err2)
+					p.logError(newCtx, "cacheproxy refresh setData failed", zap.String("key", key), zap.Error(err2))
 				}
 			}()
 		}
@@ -290,20 +298,33 @@ func (p *CacheProxy) endRefresh(key string) {
 	delete(p.refreshing, key)
 }
 
-func (p *CacheProxy) errorf(template string, args ...any) {
-	if p != nil && p.log != nil {
-		p.log.Sugar().Errorf(template, args...)
-		return
+func (p *CacheProxy) prepareLog(ctx context.Context, fields []zap.Field) (*zap.Logger, []zap.Field) {
+	var l *zap.Logger
+	if p != nil {
+		l = p.log
 	}
-	logger.Errorf(template, args...)
+	if l == nil {
+		l = logger.GetLogger()
+	}
+	if l == nil {
+		return nil, nil
+	}
+	if ctxFields := logger.ContextFields(ctx); len(ctxFields) > 0 {
+		fields = append(fields[:len(fields):len(fields)], ctxFields...)
+	}
+	return l, fields
 }
 
-func (p *CacheProxy) warnf(template string, args ...any) {
-	if p != nil && p.log != nil {
-		p.log.Sugar().Warnf(template, args...)
-		return
+func (p *CacheProxy) logError(ctx context.Context, msg string, fields ...zap.Field) {
+	if l, merged := p.prepareLog(ctx, fields); l != nil {
+		l.Error(msg, merged...)
 	}
-	logger.Warnf(template, args...)
+}
+
+func (p *CacheProxy) logWarn(ctx context.Context, msg string, fields ...zap.Field) {
+	if l, merged := p.prepareLog(ctx, fields); l != nil {
+		l.Warn(msg, merged...)
+	}
 }
 
 func (p *CacheProxy) Set(ctx context.Context, c CacheContext, key string, value string) error {
@@ -355,6 +376,8 @@ func (p *CacheProxy) getResource(ctx context.Context, key string, getter SingleG
 	}
 	timeout := durationOrDefault(p.fetchTimeout, defaultFetchTimeout)
 	ch := p.getGroup.DoChan(key, func() (out any, retErr error) {
+		flightCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), timeout)
+		defer cancel()
 		// F-22：getter 是业务方注入的外部依赖，panic 在此收敛为 error。
 		// x/sync 对 fn panic 的既有行为是领导者重抛、等待者同步 panic
 		// （singleflight.go:101-103,163-170）；不收敛则一个 panic getter
@@ -364,11 +387,13 @@ func (p *CacheProxy) getResource(ctx context.Context, key string, getter SingleG
 			if r := recover(); r != nil {
 				out = nil
 				retErr = fmt.Errorf("cacheproxy: getter panic, key(%s): %v", key, r)
-				p.errorf("cacheproxy: getter panic recovered, key(%s) panic(%v) stack(%s)", key, r, debug.Stack())
+				p.logError(flightCtx, "cacheproxy getter panic recovered",
+					zap.String("key", key),
+					zap.Any("panic", r),
+					zap.String("stack", string(debug.Stack())),
+				)
 			}
 		}()
-		flightCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), timeout)
-		defer cancel()
 		data, needFastRequery, getErr := getter.Get(flightCtx, key)
 		if getErr != nil {
 			return nil, getErr

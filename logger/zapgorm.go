@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/TomWu-Alchemi/project-framework/internal/logutil"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
 	"gorm.io/gorm"
@@ -87,16 +88,30 @@ func (l Logger) Trace(ctx context.Context, begin time.Time, fc func() (string, i
 	if !logErr && !logSlow && !logAll {
 		return
 	}
-	logger := l.logger(ctx)
-	sql, rows := fc()
+	logger := l.traceLogger(0)
+	var lvl zapcore.Level
 	switch {
 	case logErr:
-		logger.Error("trace", zap.Error(err), zap.Duration("elapsed", elapsed), zap.Int64("rows", rows), zap.String("sql", sql))
+		lvl = zapcore.ErrorLevel
 	case logSlow:
-		logger.Warn("trace", zap.Duration("elapsed", elapsed), zap.Int64("rows", rows), zap.String("sql", sql))
+		lvl = zapcore.WarnLevel
 	default:
-		logger.Info("trace", zap.Duration("elapsed", elapsed), zap.Int64("rows", rows), zap.String("sql", sql))
+		lvl = zapcore.InfoLevel
 	}
+	ce := logger.Check(lvl, "trace")
+	if ce == nil {
+		return
+	}
+	sql, rows := fc()
+	ctxFields := l.contextFields(ctx)
+	fields := make([]zap.Field, 0, 6+len(ctxFields))
+	if logErr {
+		fields = append(fields, zap.Error(err))
+	}
+	fields = append(fields, zap.Duration("elapsed", elapsed), zap.Int64("rows", rows))
+	fields = append(fields, logutil.ZapTruncatedString("sql", sql)...)
+	fields = append(fields, ctxFields...)
+	ce.Write(fields...)
 }
 
 var (
@@ -104,14 +119,26 @@ var (
 	zapgormPackage = filepath.Join("github.com", "TomWu-Alchemi", "project-framework", "logger")
 )
 
+func (l Logger) contextFields(ctx context.Context) []zapcore.Field {
+	ctxFields := ContextFields(ctx)
+	if l.Context == nil {
+		return ctxFields
+	}
+	return mergeContextFields(ctxFields, l.Context(ctx))
+}
+
 func (l Logger) logger(ctx context.Context) *zap.Logger {
+	logger := l.traceLogger(1)
+	if fields := l.contextFields(ctx); len(fields) > 0 {
+		logger = logger.With(fields...)
+	}
+	return logger
+}
+
+func (l Logger) traceLogger(extraSkip int) *zap.Logger {
 	logger := l.ZapLogger
 	if logger == nil {
 		logger = zap.NewNop()
-	}
-	if l.Context != nil {
-		fields := l.Context(ctx)
-		logger = logger.With(fields...)
 	}
 
 	if l.SkipCallerLookup {
@@ -127,7 +154,7 @@ func (l Logger) logger(ctx context.Context) *zap.Logger {
 		case strings.Contains(file, zapgormPackage):
 		case strings.HasSuffix(file, "zapgorm.go"):
 		default:
-			return logger.WithOptions(zap.AddCallerSkip(i))
+			return logger.WithOptions(zap.AddCallerSkip(i - extraSkip))
 		}
 	}
 	return logger
